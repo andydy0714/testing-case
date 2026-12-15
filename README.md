@@ -1,139 +1,96 @@
-# Allswell Technology Services - Embedded Software Engineer
+# Allswell 技術服務 - 嵌入式軟體工程師
 
-Welcome! In this task you'll write Python code that commands a simulated
-quadcopter over MAVLink — the same protocol our real aircraft speak. The
-simulator is ArduPilot SITL (the same autopilot firmware that flies our
-drones, compiled for your desktop), so everything you write here maps
-directly onto real flight code.
+歡迎！在這個任務中，你將撰寫 Python 程式碼，透過 MAVLink 協定控制一架模擬四旋翼無人機——這與我們真實飛行器使用的協定完全相同。模擬器是 ArduPilot SITL（與我們無人機上飛行的自動駕駛儀韌體相同，只是編譯為在你的桌面上執行），因此你在這裡撰寫的一切都可以直接對應到真實的飛行程式碼。
 
-**We'd rather see two parts done well than three done** sloppily. If you run out of time, describe what you'd do next in your notes.
+**我們寧願看到兩個部分做得好，也不願看到三個部分草草了事。** 如果你時間不夠，請在筆記中描述你接下來會做什麼。
 
 ---
 
-## Setup (15 minutes)
+## 環境設定（15 分鐘）
 
-Requirements: Docker, Python 3.10+. Works on macOS (Intel & Apple Silicon),
-Linux, and Windows.
+要求：Docker、Python 3.10+。適用於 macOS（Intel 和 Apple Silicon）、Linux 和 Windows。
 
 ```bash
-# 1. Start the simulator (first build compiles ArduPilot — give it ~10 min)
+# 1. 啟動模擬器（首次建置會編譯 ArduPilot —— 大約需要 10 分鐘）
 docker compose up -d --build
 
-# 2. Install Python deps
+# 2. 安裝 Python 依賴
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 3. Verify: you should see live telemetry within ~20 seconds
+# 3. 驗證：你應該在約 20 秒內看到即時遙測資料
 python starter/telemetry.py
-```
 
-The simulated drone sits at a field near Canberra, Australia, and listens
-for MAVLink on `tcp:127.0.0.1:5760`. To reset the drone to a clean state at
-any time: `docker compose restart`.
+模擬的無人機位於澳洲坎培拉附近的一片場地上，在 tcp:127.0.0.1:5760 上監聽 MAVLink 訊息。要隨時將無人機重置到乾淨狀態：docker compose restart。
 
-Tip: you can also connect a ground station (e.g. QGroundControl, or Mission
-Planner if you're on Windows) to `tcp:127.0.0.1:5762` to watch your code fly
-the drone on a map. Not required, but very helpful for debugging.
+提示：你也可以將地面站（例如 QGroundControl，或者如果你在 Windows 上則用 Mission Planner）連接到 tcp:127.0.0.1:5762，在地圖上觀看你的程式碼操控無人機飛行。這不是必須的，但對除錯非常有幫助。
 
----
+規則
+使用 pymavlink（已提供）。請不要使用更高階的 SDK（DroneKit、MAVSDK）——我們想看看你如何處理協定本身。
 
+除此之外僅使用標準函式庫（如果你寫測試，可以加上 pytest）。
 
+不得盲目使用 time.sleep() 來代替確認。 命令可能被拒絕，訊息可能遺失；你的程式碼應該透過觀察遙測資料和確認訊息來確認結果，並設定合理的逾時時間。
 
-## Rules
+擴充 starter/drone.py 或按你的喜好重構它——骨架只是一個建議，不是強制要求。
 
-- Use `pymavlink` (provided). Please don't use higher-level SDKs
-(DroneKit, MAVSDK) — we want to see how you handle the protocol itself.
-- Standard library only beyond that (plus `pytest` if you write tests).
-- **No blind** `time.sleep()` **as a substitute for confirmation.** Commands can
-be rejected and messages can be missed; your code should confirm outcomes
-by observing telemetry and acknowledgements, with sensible timeouts.
-- Extend `starter/drone.py` or restructure it however you like — the
-skeleton is a suggestion, not a requirement.
+有用的參考資料：
 
-Useful references:
+MAVLink 訊息：https://mavlink.io/en/messages/common.html
 
-- MAVLink messages: [https://mavlink.io/en/messages/common.html](https://mavlink.io/en/messages/common.html)
-- ArduCopter flight modes: GUIDED = accepts position commands from a
-companion computer; RTL = return to launch.
-- Commands are sent with `COMMAND_LONG` and confirmed with `COMMAND_ACK`.
+ArduCopter 飛行模式：GUIDED = 接受來自伴飛電腦的位置命令；RTL = 返回起飛點。
 
----
+命令透過 COMMAND_LONG 發送，並透過 COMMAND_ACK 確認。
 
+第一部分 — 解鎖並起飛
+撰寫 part1_takeoff.py：
 
+連接到無人機並等待其準備好飛行。引導模式起飛需要位置估計，這在開機後約 40–60 秒內完成，期間模擬 GPS 和 EKF 會收斂（提示：EKF_STATUS_REPORT 旗標，或 STATUSTEXT 訊息）。過早解鎖會被拒絕——而且一架已解鎖但未起飛的無人機會在約 10 秒後自動上鎖。
 
-## Part 1 — Arm and take off
+切換到 GUIDED 模式。確認模式切換確實發生了。
 
-Write `part1_takeoff.py`:
+解鎖電機。透過確認訊息和遙測資料確認。
 
-1. Connect to the drone and wait until it is ready to fly. A guided
-  takeoff needs a position estimate, which takes **~40–60 s after boot**
-   while the simulated GPS and EKF converge (hint: `EKF_STATUS_REPORT`
-   flags, or `STATUSTEXT` messages). Arming too early gets rejected — and
-   an armed drone that doesn't take off auto-disarms after ~10 s.
-2. Switch to GUIDED mode. Confirm the mode change actually happened.
-3. Arm the motors. Confirm via acknowledgement **and** telemetry.
-4. Command a takeoff to **15 m** above home.
-5. Print altitude as it climbs, and print `REACHED` when within 0.5 m of
-  target. Exit cleanly.
+命令起飛到起飛點上方 15 公尺。
 
-Every step must handle failure (rejected command, timeout) by printing a
-clear error and exiting non-zero — not by hanging or crashing with a
-traceback.
+在爬升過程中列印高度，當距離目標高度 0.5 公尺以內時列印 REACHED。乾淨結束。
 
-## Part 2 — Fly a square
+每一步都必須處理失敗情況（命令被拒絕、逾時），方式是列印清晰的錯誤訊息並以非零狀態結束——而不是掛起或以 traceback 崩潰。
 
-Write `part2_square.py` (may reuse Part 1 for takeoff):
+第二部分 — 飛一個正方形
+撰寫 part2_square.py（可以重用第一部分的起飛邏輯）：
 
-1. Take off to 15 m.
-2. Fly a square pattern, **80 m per side**, returning to the start corner
-  (hint: `SET_POSITION_TARGET_GLOBAL_INT`, or compute corner coordinates
-   and send goto commands).
-3. Consider a corner "reached" when within **2 m horizontally**. Print
-  progress (distance to next corner) at ~1 Hz while flying.
-4. After the last corner, command RTL and wait until the drone has landed
-  and disarmed. Then exit.
+起飛到 15 公尺。
 
+飛一個正方形圖案，每邊 80 公尺，返回到起始角（提示：SET_POSITION_TARGET_GLOBAL_INT，或計算角點座標並發送 goto 命令）。
 
+當水平距離在 2 公尺以內時，認為到達了一個角點。飛行過程中以約 1 Hz 的頻率列印進度（到下一个角点的距離）。
 
-## Part 3 — Battery failsafe monitor
+到達最後一個角點後，命令 RTL 並等待無人機著陸並上鎖。然後結束。
 
-Real missions get aborted by real failures. Write `part3_failsafe.py`:
+第三部分 — 電池失效保護監控
+真實任務會被真實故障中止。撰寫 part3_failsafe.py：
 
-1. Start the same square mission from Part 2.
-2. **Concurrently**, monitor battery voltage (`SYS_STATUS`). If voltage
-  drops below **11.0 V**, immediately abort the mission: command RTL,
-   log the abort reason with a timestamp, and stop sending goto commands.
-3. To make this testable, your script should also *cause* the failure:
-  ~20 seconds into the mission, set the simulator parameter
-   `SIM_BATT_VOLTAGE` to `10.5` using the MAVLink parameter protocol, and
-   confirm the parameter was actually set.
-4. The expected output: mission starts → voltage drops → your monitor
-  catches it mid-square → drone returns and lands → clean exit with a log
-   that tells the story.
+啟動與第二部分相同的正方形任務。
 
-The interesting part here is the design: mission logic and safety
-monitoring have to run at the same time and share one MAVLink connection.
-Threads, asyncio, or a single-loop state machine are all acceptable —
-tell us why you picked yours.
+同時監控電池電壓（SYS_STATUS）。如果電壓降到 11.0 V 以下，立即中止任務：命令 RTL，記錄帶時間戳的中止原因，並停止發送 goto 命令。
 
-## Bonus (only if you have time left)
+為了使這個測試可行，你的腳本還應該製造這個故障：在任務開始約 20 秒後，使用 MAVLink 參數協定將模擬器參數 SIM_BATT_VOLTAGE 設定為 10.5，並確認參數確實被設定了。
 
-Pick one, at most:
+預期的輸出：任務開始 → 電壓下降 → 你的監控器在正方形飛行途中捕獲到 → 無人機返回並著陸 → 乾淨結束，日誌講述整個故事。
 
-- Upload the square as a proper AUTO mission using the MAVLink mission
-protocol and fly it in AUTO mode.
-- A geofence monitor: define a circle around home, warn on approach,
-force RTL on breach.
+這裡有趣的部分是設計：任務邏輯和安全監控必須同時執行，並共享一個 MAVLink 連線。執行緒、asyncio 或單迴圈狀態機都是可以接受的——請告訴我們你為什麼選擇你的方案。
 
----
+加分項（僅在有剩餘時間時）
+最多選一個：
 
+使用 MAVLink 任務協定將正方形作為正式的 AUTO 任務上傳，並在 AUTO 模式下飛行。
 
+地理圍欄監控器：在起飛點周圍定義一個圓形區域，接近時警告，越界時強制 RTL。
 
-## Deliverables
+交付物
+你的程式碼（part1_takeoff.py、part2_square.py、part3_failsafe.py，以及任何共享模組），連同任何其他用於確保功能正常的程式碼。
 
-1. Your code (`part1_takeoff.py`, `part2_square.py`, `part3_failsafe.py`,
-  plus any shared modules) along with any other code used to ensure proper functionality.
-2. `NOTES.md` — half a page: design decisions, what you'd do differently
-  with more time, anything that surprised you.
+NOTES.md —— 半頁紙：設計決策、如果有更多時間你會怎麼做不同的事情、任何讓你感到驚訝的地方。
 
-Send the whole folder back as a git repo link.# allswell_embedded_interview
+將整個資料夾作為 git 儲存庫連結發回。

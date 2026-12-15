@@ -1,545 +1,363 @@
-"""无人机控制器：MAVLink 连接、遥测缓存、常用飞行动作。"""
+"""你的無人機控制器的骨架。
 
+這個檔案處理無聊的管道工作（連線、心跳、遙測串流）。飛行邏輯是你的部分。可以自由重構——這只是一個起點，不是約束。
+"""
 from __future__ import annotations
 
-import math
-import threading
 import time
-from dataclasses import dataclass, replace
-from typing import Callable, Optional
 
-from pymavlink import mavutil
+from pymavlink import mavutil, mavextra
 
 
 class DroneError(Exception):
-    """命令被拒绝或步骤超时时抛出。"""
-
-
-# 常量
-
-EARTH_RADIUS_M = 6378137.0
-
-# EKF_STATUS_REPORT.flags 的位定义（ArduPilot）
-EKF_ATTITUDE = 1
-EKF_VELOCITY_HORIZ = 2
-EKF_POS_HORIZ_ABS = 16
-EKF_POS_VERT_ABS = 32
-EKF_UNINITIALIZED = 1024
-
-# Guided 起飞需要：姿态 + 水平速度 + 水平绝对位置 + 垂直绝对位置
-EKF_READY_FLAGS = EKF_ATTITUDE | EKF_VELOCITY_HORIZ | EKF_POS_HORIZ_ABS | EKF_POS_VERT_ABS
-
-# SET_POSITION_TARGET_GLOBAL_INT 的 type_mask：只使用位置，
-# 忽略速度(bit3-5)/加速度(bit6-8)/力(bit9)/偏航(bit10)/偏航角速度(bit11)
-TYPE_MASK_POSITION_ONLY = 0b0000_1111_1111_1000  # = 4088
-
-# COMMAND_ACK.result 的可读名字，报错时好定位
-MAV_RESULT_NAMES = {
-    0: "ACCEPTED",
-    1: "TEMPORARILY_REJECTED",
-    2: "DENIED",
-    3: "UNSUPPORTED",
-    4: "FAILED",
-    5: "IN_PROGRESS",
-    6: "CANCELLED",
-}
-
-
-# 遥测快照
-
-@dataclass
-class Telemetry:
-    """读线程写、业务线程读的最新状态快照。"""
-
-    mode: str = "?"
-    armed: bool = False
-    lat: Optional[float] = None          # 度
-    lon: Optional[float] = None          # 度
-    alt_msl: Optional[float] = None      # 米（海拔）
-    alt_rel: Optional[float] = None      # 米（相对 home）
-    battery_v: Optional[float] = None    # 伏
-    ekf_flags: int = 0
-    gps_fix_type: int = 0
-    last_statustext: str = ""
-
-# 几何工具
-
-def distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """两点的水平距离（Haversine，米）。"""
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = p2 - p1
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(a))
-
-
-def offset_position(lat: float, lon: float, north_m: float, east_m: float) -> tuple[float, float]:
-    """从 (lat, lon) 往北 north_m 米、往东 east_m 米后的坐标。
-
-    小范围（几百米）内用平面近似足够，误差远小于 2 m 的判定阈值。
-    """
-    dlat = north_m / EARTH_RADIUS_M * 180.0 / math.pi
-    dlon = east_m / (EARTH_RADIUS_M * math.cos(math.radians(lat))) * 180.0 / math.pi
-    return lat + dlat, lon + dlon
-
-
-def square_corners(lat: float, lon: float, side_m: float) -> list[tuple[float, float]]:
-    """以 (lat, lon) 为起点，逆时针（北→东→南→西）绕一圈的四个角点。
-
-    最后一个角点就是起点，所以飞完会自动回到出发点。
-    """
-    north_east = offset_position(lat, lon, side_m, side_m)
-    north = offset_position(lat, lon, side_m, 0.0)
-    east = offset_position(lat, lon, 0.0, side_m)
-    return [north, north_east, east, (lat, lon)]
-
-
-# 控制器
+    """當無人機拒絕命令或某一步超時時拋出。"""
 
 class Drone:
-    """MAVLink 客户端。/ 用法::
-
-        with Drone() as d:
-            d.wait_ready()
-            d.set_mode("GUIDED")
-            d.arm()
-            d.takeoff(15)
-    """
-
-    POLL_S = 0.1          # 轮询间隔
-    GOTO_RESEND_S = 1.0   # GUIDED 位置目标的重发周期
-    LINK_TIMEOUT_S = 5.0  # 多久收不到任何消息就认为链路挂了
-
-    def __init__(
-        self,
-        connection_string: str = "tcp:127.0.0.1:5760",
-        heartbeat_timeout: float = 30.0,
-        stream_rate_hz: int = 10,
-    ) -> None:
-        # 连接失败（SITL 没起）时 pymavlink 直接抛 ConnectionRefusedError，
-        # 这里统一转成 DroneError，保证上层只处理一种异常、不会漏出 traceback。
-        try:
-            self.conn = mavutil.mavlink_connection(connection_string)
-        except OSError as exc:
-            raise DroneError(
-                f"连不上 {connection_string} —— SITL 是不是没启动？（docker compose up -d）"
-                f"（{exc}）"
-            ) from None
-
-        if self.conn.wait_heartbeat(timeout=heartbeat_timeout) is None:
-            self.conn.close()
-            raise DroneError(
-                f"{heartbeat_timeout:.0f} 秒内收不到心跳 —— SITL 是不是卡住了？（docker compose restart）"
-            )
-
-        self.target_system = self.conn.target_system
-        self.target_component = self.conn.target_component
-
-        # 请求全部数据流。10 Hz 是为了 Part 2 的 2 m 判据足够灵敏
-        # （5 m/s 时每个采样点只走 0.5 m）。
-        self.conn.mav.request_data_stream_send(
-            self.target_system,
-            self.target_component,
-            mavutil.mavlink.MAV_DATA_STREAM_ALL,
-            stream_rate_hz,
+    def __init__(self, connection_string: str = "tcp:127.0.0.1:5760") -> None:
+        self.conn = mavutil.mavlink_connection(connection_string) #用於設定連結以（初期）監聽訊息或在通道上發送訊息
+        if self.conn.wait_heartbeat(timeout=30) is None: #如果沒收到心跳訊息
+            raise DroneError("no heartbeat — is SITL running?")
+        self.conn.mav.request_data_stream_send(  #發送request_data_stream訊息
+            self.conn.target_system,
+            self.conn.target_component,
+            mavutil.mavlink.MAV_DATA_STREAM_ALL, #啟用所有資料串流
+            4,
             1,
         )
 
-        self._lock = threading.RLock()               # 保护状态快照
-        self._cv = threading.Condition(self._lock)   # 状态变化时唤醒等待者
-        self._send_lock = threading.Lock()           # 串行化所有发送
-
-        self._state = Telemetry()
-        self._acks: dict[int, int] = {}              # command -> result
-        self._params: dict[str, float] = {}
-        self._home: Optional[tuple[float, float, float]] = None
-
-        self._link_error: Optional[str] = None
-        self._last_msg_time = time.monotonic()
-        self._stop = threading.Event()
-
-        self._reader = threading.Thread(target=self._reader_loop, name="mavlink-reader", daemon=True)
-        self._reader.start()
-
-    # 生命周期
-
-    def __enter__(self) -> "Drone":
-        return self
-
-    def __exit__(self, *exc_info) -> None:
-        self.close()
-
-    def close(self) -> None:
-        self._stop.set()
-        with self._cv:
-            self._cv.notify_all()
-        if self._reader.is_alive():
-            self._reader.join(timeout=2.0)
-        try:
-            self.conn.close()
-        except Exception:
-            pass
-
-    @property
-    def state(self) -> Telemetry:
-        """当前遥测快照（拷贝，调用方随便用）。"""
-        with self._lock:
-            return replace(self._state)
-
-    @property
-    def home(self) -> Optional[tuple[float, float, float]]:
-        with self._lock:
-            return self._home
-
-    # 读线程 
-
-    def _reader_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                msg = self.conn.recv_match(blocking=True, timeout=0.5)
-            except Exception as exc:  # 连接断开等
-                with self._cv:
-                    self._link_error = f"读取 MAVLink 失败：{exc}"
-                    self._cv.notify_all()
-                return
-            if msg is None:
-                continue
-            self._handle_message(msg)
-
-    def _handle_message(self, msg) -> None:
-        mtype = msg.get_type()
-        if mtype == "BAD_DATA":          # 解析失败的分片，丢掉即可
-            return
-
-        with self._cv:
-            self._last_msg_time = time.monotonic()
-
-            if mtype == "HEARTBEAT" and msg.get_srcSystem() == self.target_system:
-                self._state.mode = mavutil.mode_string_v10(msg)
-                self._state.armed = bool(
-                    msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
-                )
-
-            elif mtype == "GLOBAL_POSITION_INT":
-                # lat/lon 是「度 × 1e7」的整数，高度是毫米
-                self._state.lat = msg.lat / 1e7 if msg.lat != 0 else self._state.lat
-                self._state.lon = msg.lon / 1e7 if msg.lon != 0 else self._state.lon
-                self._state.alt_msl = msg.alt / 1000.0
-                self._state.alt_rel = msg.relative_alt / 1000.0
-
-            elif mtype == "SYS_STATUS":
-                # voltage_battery 单位是 mV；0xFFFF 表示"未知"
-                if msg.voltage_battery != 0xFFFF:
-                    self._state.battery_v = msg.voltage_battery / 1000.0
-
-            elif mtype == "EKF_STATUS_REPORT":
-                self._state.ekf_flags = msg.flags
-
-            elif mtype == "GPS_RAW_INT":
-                self._state.gps_fix_type = msg.fix_type
-
-            elif mtype == "STATUSTEXT":
-                self._state.last_statustext = _to_str(msg.text).rstrip("\x00")
-
-            elif mtype == "COMMAND_ACK":
-                self._acks[msg.command] = msg.result
-
-            elif mtype == "PARAM_VALUE":
-                self._params[_to_str(msg.param_id).rstrip("\x00")] = msg.param_value
-
-            elif mtype == "HOME_POSITION":
-                self._home = (msg.latitude / 1e7, msg.longitude / 1e7, msg.altitude / 1000.0)
-
-            self._cv.notify_all()
-
-    # 内部工具
-
-    def _raise_if_link_dead(self) -> None:
-        """链路异常就抛错，避免业务代码无限等下去。（调用时须持锁）"""
-        if self._link_error:
-            raise DroneError(self._link_error)
-        if time.monotonic() - self._last_msg_time > self.LINK_TIMEOUT_S:
-            raise DroneError(f"遥测中断超过 {self.LINK_TIMEOUT_S:.0f} 秒")
-
-    def _wait(
-        self,
-        predicate: Callable[[], bool],
-        timeout: float,
-        what: str,
-        progress: Optional[Callable[[], None]] = None,
-        progress_interval: float = 1.0,
-    ) -> None:
-        """等到 predicate() 为真；超时抛 DroneError。
-
-        predicate 在持锁状态下执行，可以直接读 self._state。
-        """
-        deadline = time.monotonic() + timeout
-        next_progress = time.monotonic() + progress_interval
-
-        with self._cv:
-            while True:
-                self._raise_if_link_dead()
-                if predicate():
-                    return
-                now = time.monotonic()
-                if now >= deadline:
-                    raise DroneError(
-                        f"超时 {timeout:.0f}s：{what}"
-                        + (f"（飞控最后消息：{self._state.last_statustext}）"
-                           if self._state.last_statustext else "")
-                    )
-                if progress is not None and now >= next_progress:
-                    progress()
-                    next_progress = now + progress_interval
-                self._cv.wait(min(0.2, max(0.0, deadline - now)))
-
-    def _command(self, command: int, *params: float) -> None:
-        """发送 COMMAND_LONG（7 个参数，缺省补 0）。"""
-        p = list(params) + [0.0] * (7 - len(params))
-        with self._send_lock:
-            self.conn.mav.command_long_send(
-                self.target_system, self.target_component, command, 0,
-                p[0], p[1], p[2], p[3], p[4], p[5], p[6],
-            )
-
-    def _clear_ack(self, command: int) -> None:
-        with self._lock:
-            self._acks.pop(command, None)
-
-    def _ack_error(self, command: int) -> Optional[str]:
-        """如果收到过拒绝回执，返回可读的原因。（调用时须持锁）"""
-        result = self._acks.get(command)
-        if result is None or result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
-            return None
-        return MAV_RESULT_NAMES.get(result, f"result={result}")
-
-    # 动作
-
-    def wait_ready(self, timeout: float = 120.0) -> None:
-        """等到 EKF/GPS 收敛、可以安全起飞。
-
-        SITL 开机后要 40–60 s 等模拟 GPS 定位和 EKF 收敛，
-        提前解锁会被飞控拒绝。
-        """
-        start = time.monotonic()
-
-        def progress() -> None:
-            st = self._state
-            print(
-                f"  等待 EKF 收敛 {time.monotonic() - start:4.0f}s | "
-                f"flags={st.ekf_flags:#06x} gps_fix={st.gps_fix_type} alt={st.alt_rel}",
-                flush=True,
-            )
-
-        self._wait(
-            lambda: (self._state.ekf_flags & EKF_READY_FLAGS) == EKF_READY_FLAGS
-                    and self._state.alt_rel is not None,
-            timeout,
-            "EKF/GPS 收敛（通常需要 40–60 秒）",
-            progress=progress,
-            progress_interval=5.0,
-        )
-        print(f"  飞控就绪：EKF flags={self._state.ekf_flags:#06x}", flush=True)
+    
+        # ------------------------------------------------------------------
+        # TODO: 實作下面的方法（並新增你需要的其他任何東西）。
+        # 提示：
+        #   - self.conn.mode_mapping() 將模式名稱（"GUIDED"）對應到模式 ID。
+        #   - 命令以 COMMAND_LONG 發出；自動駕駛儀以攜帶結果碼的
+        #     COMMAND_ACK 回覆。收到確認並不等同於動作已完成——
+        #     還需要透過遙測資料確認。
+        #   - self.conn.recv_match(type=..., blocking=True, timeout=...)
+        #     是你等待特定訊息的好幫手。
+        # ------------------------------------------------------------------
 
     def set_mode(self, mode_name: str, timeout: float = 10.0) -> None:
-        """切换飞行模式，并确认模式真的切过去了（看心跳，不只看回执）。"""
-        mapping = self.conn.mode_mapping() or {}
-        if mode_name not in mapping:
-            raise DroneError(f"未知模式 {mode_name!r}，可选：{sorted(mapping)}")
-        mode_id = mapping[mode_name]
+        """切換飛行模式並確認切換發生了。"""
 
-        self._clear_ack(mavutil.mavlink.MAV_CMD_DO_SET_MODE)
-        self._command(
-            mavutil.mavlink.MAV_CMD_DO_SET_MODE,
-            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-            float(mode_id),
+        print(f"切換模式到 {mode_name}...")
+        start = time.monotonic()
+
+        mode_id= self.conn.mode_mapping()[mode_name] #將模式名稱比如"GUIDED"對應到模式ID然後記錄
+        self.conn.mav.command_long_send(  #發送command_long訊息
+            self.conn.target_system,
+            self.conn.target_component,
+            mavutil.mavlink.MAV_CMD_DO_SET_MODE, #MAV_CMD_DO_SET_MODE切換模式的指令
+            0, #首次傳送
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, #自訂模式
+            mode_id, #模式ID
+            0,0,0,0,0, #自定模式指令沒用到的參數
         )
 
-        def ok() -> bool:
-            reason = self._ack_error(mavutil.mavlink.MAV_CMD_DO_SET_MODE)
-            if reason:
-                raise DroneError(f"切换 {mode_name} 被拒绝：{reason}")
-            return self._state.mode == mode_name
+        remaining = timeout - (time.monotonic() - start)
+        ack=self.conn.recv_match(
+            type ="COMMAND_ACK",
+            condition=f"COMMAND_ACK.command == {mavutil.mavlink.MAV_CMD_DO_SET_MODE}",
+            blocking=True,
+            timeout=remaining
+        ) #接收command_ack訊息，確認切換模式的命令是否有效
+        if ack is None:
+            raise DroneError("等待切換模式命令的 COMMAND_ACK 逾時")
+        if ack.result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+            raise DroneError(f"切換模式的命令未被接受,結果碼：{ack.result}")
 
-        self._wait(ok, timeout, f"切换到 {mode_name} 模式")
-        print(f"  模式已确认为 {mode_name}", flush=True)
+        while time.monotonic() - start < timeout: #在逾時前確認心跳訊息
+            remaining = timeout - (time.monotonic() - start) #計算逾時前剩餘的時間
+            heartbeat =self.conn.recv_match(type = "HEARTBEAT",blocking=True,timeout = remaining) #接收心跳訊息
+            if heartbeat is None:
+                raise DroneError("等待心跳訊息逾時")
+            if heartbeat.custom_mode == mode_id: #確認心跳訊息的custom_mode是否與目標模式ID相同
+                print(f"切換模式 '{mode_name}' 成功!")
+                return 
+                
 
+        raise DroneError(f"等待切換到 {mode_name} 逾時")
+                    
     def arm(self, timeout: float = 30.0) -> None:
-        """解锁电机。回执 accepted + 遥测 armed 双重确认。"""
-        if self.state.armed:
-            print("  已经是解锁状态", flush=True)
-            return
+        """解鎖電機。透過確認訊息和遙測資料確認。""" 
 
-        self._clear_ack(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM)
-        # param1 = 1 表示 arm
-        self._command(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1.0)
+        print("解鎖電機...")     
+        start = time.monotonic()
 
-        def ok() -> bool:
-            reason = self._ack_error(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM)
-            if reason:
-                raise DroneError(
-                    f"解锁被拒绝：{reason}"
-                    + (f"（飞控消息：{self._state.last_statustext}）"
-                       if self._state.last_statustext else "")
-                )
-            return self._state.armed
+        self.conn.mav.command_long_send(
+            self.conn.target_system,
+            self.conn.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, #解鎖電機的指令
+            0, #首次傳送
+            1, #解鎖電機
+            0, #不强制解鎖
+            0,0,0,0,0,0 #解鎖電機的指令沒用到的參數
+        )
 
-        self._wait(ok, timeout, "解锁电机")
-        print("  电机已解锁（回执 + 遥测一致）", flush=True)
+        remaining = timeout - (time.monotonic() - start)
+        ack = self.conn.recv_match(
+            type="COMMAND_ACK", 
+            condition=f"COMMAND_ACK.command == {mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM}", 
+            blocking=True, 
+            timeout=remaining
+        ) #接收command_ack訊息，確認解鎖電機的命令是否有效
+        if ack is None:
+            raise DroneError("等待解鎖電機命令的 COMMAND_ACK 逾時")
+        if ack.result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+            raise DroneError(f"解鎖電機的命令未被接受,結果碼：{ack.result}")
 
-    def takeoff(self, altitude_m: float, timeout: float = 60.0, tolerance: float = 0.5) -> None:
-        """起飞到相对 home 的 altitude_m 米，阻塞到误差 ≤ tolerance。"""
-        if not self.state.armed:
-            raise DroneError("电机未解锁，不能起飞")
+        while time.monotonic() - start < timeout: #在逾時前確認心跳訊息
+            remaining = timeout - (time.monotonic() - start) #計算逾時前剩餘的時間
+            heartbeat =self.conn.recv_match(type="HEARTBEAT",blocking=True,timeout=remaining) #接收心跳訊息
+            if heartbeat is None:
+                raise DroneError("等待心跳訊息逾時")
+            if heartbeat.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED: 
+                #確認心跳訊息的base_mode是否與目標模式ID相同 
+                print("解鎖電機成功!")
+                return
+            
+        raise DroneError(f"等待解鎖電機逾時")
+    
 
-        self._clear_ack(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF)
-        # GUIDED 模式下 param7 = 相对 home 的目标高度（米）
-        self._command(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, altitude_m)
+    def takeoff(self, altitude_m: float, timeout: float = 60.0) -> None:
+        """起飛並阻塞直到距離目標高度 0.5 公尺以內。"""
 
-        deadline = time.monotonic() + timeout
+        print(f"準備起飛...")
+        start = time.monotonic()
+
+        self.conn.mav.command_long_send(
+            self.conn.target_system,
+            self.conn.target_component,
+            mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, #起飛的指令
+            0, #首次傳送
+            0,0,0,0,0,0, #起飛的指令沒用到的的參數
+            altitude_m 
+        )
+
+        remaining = timeout - (time.monotonic() - start)
+        ack = self.conn.recv_match(
+            type="COMMAND_ACK",
+            condition=f"COMMAND_ACK.command == {mavutil.mavlink.MAV_CMD_NAV_TAKEOFF}",
+            blocking=True,
+            timeout=remaining,
+        ) #接收command_ack訊息，確認起飛的命令是否有效
+        if ack is None:
+            raise DroneError("等待起飛命令的 COMMAND_ACK 逾時")
+        if ack.result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+            raise DroneError(f"起飛的命令未被接受,結果碼：{ack.result}")
+
         last_print = 0.0
+        while time.monotonic() - start < timeout:
+            remaining = timeout -(time.monotonic() - start)
 
-        while True:
+            altitude = self.conn.recv_match(type="GLOBAL_POSITION_INT", blocking=True, timeout=remaining) 
+            #接收GLOBAL_POSITION_INT訊息，確認高度是否達到目標高度
+            if altitude is None:
+                raise DroneError("等待 GLOBAL_POSITION_INT 逾時")
+            
+            current_alt_m = altitude.relative_alt / 1000.0 #將高度訊息轉換為公尺
+
             now = time.monotonic()
-            with self._lock:
-                self._raise_if_link_dead()
-                reason = self._ack_error(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF)
-                if reason:
-                    raise DroneError(f"起飞命令被拒绝：{reason}")
-                alt = self._state.alt_rel
-                armed = self._state.armed
-
-            # 解锁后不起飞，飞控约 10 秒会自动上锁 —— 这里显式报错，别默默等超时
-            if not armed:
-                raise DroneError("起飞过程中电机被上锁了（可能因为起飞命令未被接受）")
-
-            if alt is not None and now - last_print >= 1.0:
+            if now - last_print >= 1.0:
+                print(f"起飛中,高度：{current_alt_m:.2f} m")
                 last_print = now
-                print(f"  爬升中 {alt:5.1f} / {altitude_m:.1f} m", flush=True)
 
-            if alt is not None and alt >= altitude_m - tolerance:
-                print(f"  到达高度 {alt:.2f} m（目标 {altitude_m:.1f} m）", flush=True)
+            if abs(current_alt_m - altitude_m ) <= 0.5: #確認高度是否達到目標高度(0.5公尺以內)
+                print("REACHED")
+                return
+        
+        raise DroneError(f"起飛逾時：未在 {timeout} 秒內到達目標高度 {altitude_m} 公尺") #逾時抛出錯誤
+    
+    
+    def goto(self, lat: float, lon: float, alt_m: float, timeout: float = 120.0) -> None:
+        """命令無人機飛往一個全域位置（GUIDED 模式）。"""
+
+        start = time.monotonic()
+
+        type_mask = (
+        mavutil.mavlink.POSITION_TARGET_TYPEMASK_VX_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_VY_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_VZ_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_AX_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_AY_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_AZ_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_YAW_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE
+        )
+
+        self.conn.mav.set_position_target_global_int_send(
+            0, 
+            self.conn.target_system,
+            self.conn.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT, #設定全域（WGS84）座標系 + 相對母線位置的高度
+            type_mask, #只要x,y,z位置
+            int(lat * 1e7), #緯度
+            int(lon * 1e7), #經度
+            alt_m, #高度
+            0,0,0, #NED參考系中的X,Y,Z速度不用
+            0,0,0, #NED參考系中的X,Y,Z加速度不用
+            0,0 #偏航和偏航率設定點不用
+        )
+
+        last_print = 0.0
+        while True:
+            remaining =timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                raise DroneError(f"飛往目標位置逾時：未在 {timeout} 秒內到達目標位置")
+
+            goto_msg = self.conn.recv_match(type="GLOBAL_POSITION_INT", blocking=True, timeout=remaining) 
+            #接收GLOBAL_POSITION_INT訊息，確認位置是否達到目標位置
+
+            if goto_msg is None:
+                raise DroneError("等待 GLOBAL_POSITION_INT 逾時")
+
+            distance = mavextra.distance_lat_lon(goto_msg.lat/1e7, goto_msg.lon/1e7, lat, lon)
+
+            now = time.monotonic()
+            if now - last_print > 1.0:
+                print(f"距離目標位置 {distance:.2f} 公尺")
+                last_print = now
+
+            if distance <= 2: #確認位置是否達到目標位置(2公尺以內)
+                print("REACHED")
                 return
 
-            if now >= deadline:
-                raise DroneError(f"超时 {timeout:.0f}s：未到达 {altitude_m:.1f} m（当前 {alt}）")
+    def wait_ekf_ready(self, timeout: float = 90.0) -> None:
+        """等待EKF收斂到可起飛狀態,持續監聽 EKF_STATUS_REPORT，直到關鍵估計旗標全部置位，且沒有表示 EKF 異常的錯誤旗標。"""
+        
+        start = time.monotonic()
+        print("等待 EKF 收斂...")
 
-            time.sleep(self.POLL_S)  # 轮询间隔
+        # 必須為 1 的旗標：姿態、水平/垂直速度、相對水平位置、預測相對水平位置
+        required = (
+        mavutil.mavlink.EKF_ATTITUDE
+        | mavutil.mavlink.EKF_VELOCITY_HORIZ
+        | mavutil.mavlink.EKF_VELOCITY_VERT
+        | mavutil.mavlink.EKF_POS_HORIZ_REL
+        | mavutil.mavlink.EKF_POS_HORIZ_ABS
+        | mavutil.mavlink.EKF_POS_VERT_ABS
+        | mavutil.mavlink.EKF_PRED_POS_HORIZ_REL
+        )
 
-    def goto(self, lat: float, lon: float, alt_m: float) -> None:
-        """GUIDED 模式下的位置指令（SET_POSITION_TARGET_GLOBAL_INT）。
+        # 必須為 0 的旗標：EKF 處於恆定位置模式表示位置不可信
+        error = mavutil.mavlink.EKF_CONST_POS_MODE
 
-        这是"设定目标"，飞控不回应执 —— 是否到达要看遥测。
-        """
-        with self._send_lock:
-            self.conn.mav.set_position_target_global_int_send(
-                0,  # time_boot_ms，飞控会忽略
-                self.target_system,
-                self.target_component,
-                mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                TYPE_MASK_POSITION_ONLY,
-                int(round(lat * 1e7)),
-                int(round(lon * 1e7)),
-                float(alt_m),
-                0, 0, 0,   # 速度（被 type_mask 忽略）
-                0, 0, 0,   # 加速度（被忽略）
-                0, 0,      # 偏航 / 偏航角速度（被忽略）
+        while time.monotonic() - start < timeout:
+            remaining = timeout - (time.monotonic() - start)
+            ekf_msg = self.conn.recv_match(type="EKF_STATUS_REPORT", blocking=True, timeout=remaining) 
+            #接收EKF_STATUS_REPORT訊息
+
+            if ekf_msg is None:
+                raise DroneError("等待 EKF_STATUS_REPORT 逾時")
+
+            if (ekf_msg.flags & required) == required and (ekf_msg.flags & error) == 0: 
+                #確認EKF_STATUS_REPORT訊息的flags是否符合要求
+                print("EKF READY")
+                return
+
+    def get_position(self, timeout: float = 10.0) -> tuple:
+        """取得無人機的當前位置（緯度、經度、高度）。"""
+        
+        start = time.monotonic()
+
+        while time.monotonic() - start < timeout:
+            remaining = timeout - (time.monotonic() - start)
+            pos_msg = self.conn.recv_match(type="GLOBAL_POSITION_INT", blocking=True, timeout=remaining) 
+            #接收GLOBAL_POSITION_INT訊息
+
+            if pos_msg is None:
+                raise DroneError("等待 GLOBAL_POSITION_INT 逾時")
+
+            lat = pos_msg.lat / 1e7
+            lon = pos_msg.lon / 1e7
+            alt_m = pos_msg.relative_alt / 1000.0
+
+            return lat, lon, alt_m
+
+        raise DroneError(f"取得位置逾時：未在 {timeout} 秒內取得位置")        
+
+    def wait_disarmed(self, timeout: float = 180.0) -> None:
+        """等待無人機上鎖（例如 RTL 著陸後）。"""
+        
+        start = time.monotonic()
+
+        while time.monotonic() - start < timeout:
+            remaining = timeout - (time.monotonic() - start)
+            heartbeat = self.conn.recv_match(
+                type="HEARTBEAT", blocking=True, timeout=remaining
             )
+            if heartbeat is None:
+                raise DroneError("等待心跳訊息逾時")
+            if not (heartbeat.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED):
+                print("已著陸並上鎖")
+                return
 
-    def fly_to(
-        self,
-        lat: float,
-        lon: float,
-        alt_m: float,
-        tolerance: float = 2.0,
-        timeout: float = 120.0,
-        label: str = "目标点",
-    ) -> None:
-        """飞向一个点并等它到达（水平距离 ≤ tolerance），期间 1 Hz 打印进度。"""
-        deadline = time.monotonic() + timeout
-        last_send = 0.0
-        last_print = 0.0
+        raise DroneError(f"等待上鎖逾時：未在 {timeout} 秒內上鎖")
 
-        while True:
-            now = time.monotonic()
+    def goto_send(self, lat: float, lon: float, alt_m: float) -> None:
+        """命令無人機飛往一個全域位置（GUIDED 模式）,只送 SET_POSITION_TARGET_GLOBAL_INT，不阻塞等待"""
 
-            # 1 Hz 重发目标：GUIDED 的目标会保持，但周期性重发更抗丢包
-            if now - last_send >= self.GOTO_RESEND_S:
-                self.goto(lat, lon, alt_m)
-                last_send = now
+        type_mask = (
+        mavutil.mavlink.POSITION_TARGET_TYPEMASK_VX_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_VY_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_VZ_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_AX_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_AY_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_AZ_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_YAW_IGNORE
+        | mavutil.mavlink.POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE
+        )
 
-            st = self.state
-            if st.lat is not None:
-                dist = distance_m(st.lat, st.lon, lat, lon)
-                if now - last_print >= 1.0:
-                    last_print = now
-                    print(
-                        f"  {label}: 距目标 {dist:6.1f} m, 高度 {st.alt_rel:.1f} m",
-                        flush=True,
-                    )
-                if dist <= tolerance:
-                    print(f"  到达 {label}（{dist:.2f} m ≤ {tolerance:.1f} m）", flush=True)
+        self.conn.mav.set_position_target_global_int_send(
+            0, 
+            self.conn.target_system,
+            self.conn.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT, #設定全域（WGS84）座標系 + 相對母線位置的高度
+            type_mask, #只要x,y,z位置
+            int(lat * 1e7), #緯度
+            int(lon * 1e7), #經度
+            alt_m, #高度
+            0,0,0, #NED參考系中的X,Y,Z速度不用
+            0,0,0, #NED參考系中的X,Y,Z加速度不用
+            0,0 #偏航和偏航率設定點不用
+        ) 
+
+    def set_param(self, name: str, value: float, timeout: float = 10.0) -> None:
+        """設定飛控參數並確認成功。"""
+
+        print(f"設定參數 {name} = {value}...")
+        start = time.monotonic()
+
+        self.conn.mav.param_set_send(
+            self.conn.target_system,
+            self.conn.target_component,
+            name.encode("ascii"),
+            value,
+            mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+        )
+
+        while time.monotonic() - start < timeout:
+            remaining = timeout - (time.monotonic() - start)
+            param_msg = self.conn.recv_match(type="PARAM_VALUE", blocking=True, timeout=remaining)
+
+            if param_msg is None:
+                raise DroneError("等待 PARAM_VALUE 逾時")
+
+            if param_msg.param_id.strip("\x00") == name:
+                if abs(param_msg.param_value - value) < 1e-3:
+                    print(f"參數 {name} 設定成功!")
                     return
+                else:
+                    raise DroneError(f"參數 {name} 設定失敗")
 
-            if now >= deadline:
-                raise DroneError(f"超时 {timeout:.0f}s：{label} 没飞到（还差 {dist:.1f} m）")
+        raise DroneError(f"等待參數 {name} 設定逾時")
 
-            time.sleep(self.POLL_S)  # 轮询间隔
-
-    def rtl(self, timeout: float = 10.0) -> None:
-        """返航（RTL 模式）。"""
-        self.set_mode("RTL", timeout=timeout)
-
-    def wait_landed(self, timeout: float = 240.0) -> None:
-        """等到落地并自动上锁。"""
-        def progress() -> None:
-            st = self._state
-            print(f"  返航中：模式={st.mode} 高度={st.alt_rel} m armed={st.armed}", flush=True)
-
-        self._wait(
-            lambda: self._state.alt_rel is not None
-                    and self._state.alt_rel < 0.5
-                    and not self._state.armed,
-            timeout,
-            "落地并上锁",
-            progress=progress,
-            progress_interval=5.0,
-        )
-        print("  已落地并上锁", flush=True)
-
-    def param_set(self, name: str, value: float, timeout: float = 10.0) -> float:
-        """设置飞控参数，并读到 PARAM_VALUE 回读值才算成功。"""
-        with self._lock:
-            self._params.pop(name, None)
-
-        with self._send_lock:
-            self.conn.mav.param_set_send(
-                self.target_system,
-                self.target_component,
-                name.encode("utf8"),
-                float(value),
-                mavutil.mavlink.MAV_PARAM_TYPE_REAL32,
-            )
-
-        # 允许 0.05 的误差：REAL32 的精度本来就不够精确
-        self._wait(
-            lambda: name in self._params and abs(self._params[name] - value) < 0.05,
-            timeout,
-            f"确认参数 {name}={value}",
-        )
-        return self._params[name]
+    
 
 
-def _to_str(value) -> str:
-    """PARAM_VALUE.param_id / STATUSTEXT.text 在不同版本里可能是 bytes。"""
-    if isinstance(value, bytes):
-        return value.decode("utf8", errors="replace")
-    return str(value)
 
 
-def require_position(drone: Drone) -> tuple[float, float]:
-    """取当前水平位置；还没有位置估计就报错。"""
-    st = drone.state
-    if st.lat is None or st.lon is None:
-        raise DroneError("还没有位置估计，无法计算航线")
-    return st.lat, st.lon
+
+
+
+

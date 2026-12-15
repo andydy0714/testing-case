@@ -1,8 +1,7 @@
-"""Setup check: connects to SITL and prints live telemetry.
+"""环境检查：连接到 SITL 并打印实时遥测数据。
 
-Run this first. If you see altitude/battery/mode updating, you're good to go.
+先运行这个。如果你看到高度/电池/模式在更新，你就可以开始了。
 """
-
 import sys
 import time
 
